@@ -10,7 +10,9 @@
 # 站点结构（2026-12-02 核实，证据见下）：
 #   - 站是 Flutter Web 应用，首页 HTML 只有加载壳，没有任何
 #     分类/列表/链接；内容全走 JSON 接口
-#   - API：https://api.yueseglobal.com + "/api/"
+#   - API：走站自身域名的 /api/ 代理（见下第 3 条），
+#     如 https://ys.w6ep4k7t.icu/api/；直连
+#     https://api.yueseglobal.com 一律返回 9527
 #     分类 videos/classification，列表 videos/index
 #     （page/size/sort，可选 categories），详情 videos/detail
 #     （id，可选 line_idx），搜索 videos/search
@@ -30,23 +32,48 @@
 #   2. 本站 main.dart.js（4.4MB，2026-12-02 下载原文）：
 #      API 域名、上面全部端点名与参数名、返回信封、路由
 #      /video/:id，均从该文件原文提取。
-#   3. 同机直连 API 实测：index/app_config、index/info、
-#      videos/classification、videos/index、
-#      videos/search_keywords 五个端点 GET 均返回
-#      {"error":9527,"content":"","message":"Error"}；
-#      POST 直接挂起无返回。JS 里有 KeyApiEncryptConfig
-#      开关：开启时请求/响应走 AES 加密，未签名裸请求会被拒。
-#      所以本 py 的 API 调用在 TVBox 里也可能返回空列表，
-#      不是解析写错，是接口不认裸请求。
-#   4. 播放地址模板来自 SleazyFork 油猴脚本
-#      《月色视频破解VIP视频免费看》v1.1（全文已读）：
-#      它劫持站内 JSON（video_id/title/post_date/web_link/
-#      video_img），用 video_id 拼出
-#      https://playlist-ys.ynuc5.com/hls/contents/videos/
-#      {floor(id/1000)*1000}/{id}/{id}.mp4/playlist-v1-a1.m3u8。
-#      本机 curl 该 CDN 返回 000（连不上），从未验证能播；
-#      playerContent 只在拿到数字 video_id 时按此模板拼，
-#      拿不到返回空地址。
+#   3. 2026-12-02 修好的走法（已实测出数据）：
+#      接口必须走站自身域名的 /api/ 代理，例如
+#      https://ys.w6ep4k7t.icu/api/videos/index；直连
+#      https://api.yueseglobal.com 一律返回
+#      {"error":9527,...}（裸 GET、POST 明文、POST 加密体、
+#      GET 带加密体都试过，全是 9527；备用域名
+#      ys.24fwwn44.icu 的 /api/ 也通）。main.dart.js
+#      里 ap6() 把 API 地址解析成“当前站域名 + /api/”，
+#      所以 App 本身也是走同源代理，不是直连 API 域名。
+#      请求侧不用加密：分类/列表/详情/搜索全是 GET 带
+#      query 参数（h8/wC）；请求拦截器 qu 只在 POST
+#      有 body 且 KeyApiEncryptConfig==="1" 时才加密
+#      （bOQ），浏览类请求走不到那一步。
+#      响应侧必须解密：content 是
+#      {"encrypt":1,"encryptData":"base64..."}，按 bOR
+#      逻辑 AES-128-CBC 解密，key 与 IV 都是
+#      "LqzCOd16vnYhOHTz" 的 UTF-8（16 字节），PKCS7
+#      填充；解出来是 JSON 字符串，个别端点（分类、
+#      标签）解出来还是 {"error":0,"content":[...]}
+#      再包一层，要继续拆。解密用本文件自带的纯
+#      Python AES（TVBox 环境不保证有 Crypto 库），
+#      已用本站真实密文验过。ENCRYPT 开关在
+#      index_byall 返回里是 1。
+#   4. 播放地址：详情接口直接给真实 video_url，例如
+#      https://yuese.b-cdn.net/hls/contents/videos/
+#      22000/22538/,22538.mp4,22538_720p.mp4,.urlset/
+#      master.m3u8?k=...&t=...（k/t 签名，约 5 小时有效，
+#      每次播放现取）。2026-12-02 实测该地址返回 200，
+#      内容是多码率 master.m3u8，播放已验通（本机 curl）。
+#      playerContent 先调详情拿 video_url；详情里没有
+#      时再按线路名调 videos/switch_line 换地址，都没有
+#      才按油猴脚本模板拼
+#      playlist-ys.ynuc5.com/.../playlist-v1-a1.m3u8
+#      （该 CDN 本机连不上，未验证，只作兜底）。
+#      注意：未登录访客取 video_url 有短时间窗口限制，
+#      短时间内连取几次后返回 is_limit_over=1、
+#      video_url 为空、cdn_lines 为空；闲置 300 秒后
+#      复测已恢复（2026-12-02 实测，两次间隔 60 秒都
+#      正常）。switch_line 也已验通：按线路 idx 换地址，
+#      如海外线路1 返回 english.usa-playstation.com
+#      的签名 m3u8。详情其余字段（标题、简介、分类、
+#      标签）不受限制影响。
 #   5. 封面图是 AES 加密文件（脚本注"实际为 aes 文件无法
 #      显示"；JS 里有 AES 解密与 /aes_image_cache），TVBox
 #      直接加载显示不了，vod_pic 一律留空。
@@ -59,10 +86,19 @@
 #      本 py 不处理登录，未登录/非 VIP 可能播不了或有次数限制。
 #
 # 限制：
-#   - 分类/列表/详情/搜索全走 API；API 不通时返回空，
+#   - 分类/列表/详情/搜索全走同源 /api/ 代理 + 响应 AES 解密；
+#     代理域名失效时依次试 BASES 里下一个，全部不通返回空，
 #     首页抓不到分类时回退到"首页推荐"一个分类。
-#   - 播放地址模板未验证（见上第 4 条），播不了先看是不是
-#     模板失效或 is_limit_over 限制，不要只改解析。
+#   - 播放优先用详情里的 video_url（已验通，见上第 4 条）；
+#     未登录访客短时间内连取 video_url 会触发
+#     is_limit_over=1 返回空，闲置约 5 分钟恢复，
+#     也可换网络或登录。
+#   - 封面图是 AES 加密文件（.jpg.aes），TVBox 显示不了，
+#     vod_pic 一律留空。
+#   - 分集接口 videos/list_bydvd 未验证（抽查 34 部详情全是
+#     dvd_id=0 的单片）；线路 cdn_lines 已核实，VIP 线路
+#     （vip_only/locked=1）未登录可能播不了；登录接口本 py
+#     不处理。
 #   - 未在 TVBox 实测。
 #
 # 用法：
@@ -77,8 +113,8 @@ try:
 except Exception:
     _BaseSpider = object
 
-# API 域名（main.dart.js 原文）；站域名轮换，只用于 HTML 兜底
-API = "https://api.yueseglobal.com"
+# 站域名轮换：API 必须走站自身域名的 /api/ 代理（见文件头第 3 条），
+# 直连 https://api.yueseglobal.com 一律返回 error 9527
 BASES = [
     "https://ys.w6ep4k7t.icu",
     "https://ys.24fwwn44.icu",
@@ -87,6 +123,10 @@ BASES = [
     "https://yuese03.cc",
 ]
 BASE = BASES[0]
+# 响应 content 的 AES-128-CBC 密钥与 IV（main.dart.js 原文 bOQ/bOR，
+# key 与 IV 都是 "LqzCOd16vnYhOHTz" 的 UTF-8，共 16 字节）
+AES_KEY = b"LqzCOd16vnYhOHTz"
+AES_IV = b"LqzCOd16vnYhOHTz"
 UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -94,6 +134,157 @@ UA = {
     "Referer": BASE + "/",
 }
 PAGE_SIZE = 24
+
+# ---- 纯 Python AES-128 解密（CBC + PKCS7）----
+# TVBox 的 py 环境不保证有 Crypto 库，所以这里自带一份最小实现，
+# 只用于解密接口返回的 encryptData（标准 FIPS-197 向量、Node 加密
+# 往返、本站真实密文三重验过）。
+
+import base64
+import json
+
+_AES_SBOX = (
+    0x63, 0x7C, 0x77, 0x7B, 0xF2, 0x6B, 0x6F, 0xC5, 0x30, 0x01, 0x67, 0x2B, 0xFE, 0xD7, 0xAB, 0x76,
+    0xCA, 0x82, 0xC9, 0x7D, 0xFA, 0x59, 0x47, 0xF0, 0xAD, 0xD4, 0xA2, 0xAF, 0x9C, 0xA4, 0x72, 0xC0,
+    0xB7, 0xFD, 0x93, 0x26, 0x36, 0x3F, 0xF7, 0xCC, 0x34, 0xA5, 0xE5, 0xF1, 0x71, 0xD8, 0x31, 0x15,
+    0x04, 0xC7, 0x23, 0xC3, 0x18, 0x96, 0x05, 0x9A, 0x07, 0x12, 0x80, 0xE2, 0xEB, 0x27, 0xB2, 0x75,
+    0x09, 0x83, 0x2C, 0x1A, 0x1B, 0x6E, 0x5A, 0xA0, 0x52, 0x3B, 0xD6, 0xB3, 0x29, 0xE3, 0x2F, 0x84,
+    0x53, 0xD1, 0x00, 0xED, 0x20, 0xFC, 0xB1, 0x5B, 0x6A, 0xCB, 0xBE, 0x39, 0x4A, 0x4C, 0x58, 0xCF,
+    0xD0, 0xEF, 0xAA, 0xFB, 0x43, 0x4D, 0x33, 0x85, 0x45, 0xF9, 0x02, 0x7F, 0x50, 0x3C, 0x9F, 0xA8,
+    0x51, 0xA3, 0x40, 0x8F, 0x92, 0x9D, 0x38, 0xF5, 0xBC, 0xB6, 0xDA, 0x21, 0x10, 0xFF, 0xF3, 0xD2,
+    0xCD, 0x0C, 0x13, 0xEC, 0x5F, 0x97, 0x44, 0x17, 0xC4, 0xA7, 0x7E, 0x3D, 0x64, 0x5D, 0x19, 0x73,
+    0x60, 0x81, 0x4F, 0xDC, 0x22, 0x2A, 0x90, 0x88, 0x46, 0xEE, 0xB8, 0x14, 0xDE, 0x5E, 0x0B, 0xDB,
+    0xE0, 0x32, 0x3A, 0x0A, 0x49, 0x06, 0x24, 0x5C, 0xC2, 0xD3, 0xAC, 0x62, 0x91, 0x95, 0xE4, 0x79,
+    0xE7, 0xC8, 0x37, 0x6D, 0x8D, 0xD5, 0x4E, 0xA9, 0x6C, 0x56, 0xF4, 0xEA, 0x65, 0x7A, 0xAE, 0x08,
+    0xBA, 0x78, 0x25, 0x2E, 0x1C, 0xA6, 0xB4, 0xC6, 0xE8, 0xDD, 0x74, 0x1F, 0x4B, 0xBD, 0x8B, 0x8A,
+    0x70, 0x3E, 0xB5, 0x66, 0x48, 0x03, 0xF6, 0x0E, 0x61, 0x35, 0x57, 0xB9, 0x86, 0xC1, 0x1D, 0x9E,
+    0xE1, 0xF8, 0x98, 0x11, 0x69, 0xD9, 0x8E, 0x94, 0x9B, 0x1E, 0x87, 0xE9, 0xCE, 0x55, 0x28, 0xDF,
+    0x8C, 0xA1, 0x89, 0x0D, 0xBF, 0xE6, 0x42, 0x68, 0x41, 0x99, 0x2D, 0x0F, 0xB0, 0x54, 0xBB, 0x16,
+)
+_AES_INV_SBOX = (
+    0x52, 0x09, 0x6A, 0xD5, 0x30, 0x36, 0xA5, 0x38, 0xBF, 0x40, 0xA3, 0x9E, 0x81, 0xF3, 0xD7, 0xFB,
+    0x7C, 0xE3, 0x39, 0x82, 0x9B, 0x2F, 0xFF, 0x87, 0x34, 0x8E, 0x43, 0x44, 0xC4, 0xDE, 0xE9, 0xCB,
+    0x54, 0x7B, 0x94, 0x32, 0xA6, 0xC2, 0x23, 0x3D, 0xEE, 0x4C, 0x95, 0x0B, 0x42, 0xFA, 0xC3, 0x4E,
+    0x08, 0x2E, 0xA1, 0x66, 0x28, 0xD9, 0x24, 0xB2, 0x76, 0x5B, 0xA2, 0x49, 0x6D, 0x8B, 0xD1, 0x25,
+    0x72, 0xF8, 0xF6, 0x64, 0x86, 0x68, 0x98, 0x16, 0xD4, 0xA4, 0x5C, 0xCC, 0x5D, 0x65, 0xB6, 0x92,
+    0x6C, 0x70, 0x48, 0x50, 0xFD, 0xED, 0xB9, 0xDA, 0x5E, 0x15, 0x46, 0x57, 0xA7, 0x8D, 0x9D, 0x84,
+    0x90, 0xD8, 0xAB, 0x00, 0x8C, 0xBC, 0xD3, 0x0A, 0xF7, 0xE4, 0x58, 0x05, 0xB8, 0xB3, 0x45, 0x06,
+    0xD0, 0x2C, 0x1E, 0x8F, 0xCA, 0x3F, 0x0F, 0x02, 0xC1, 0xAF, 0xBD, 0x03, 0x01, 0x13, 0x8A, 0x6B,
+    0x3A, 0x91, 0x11, 0x41, 0x4F, 0x67, 0xDC, 0xEA, 0x97, 0xF2, 0xCF, 0xCE, 0xF0, 0xB4, 0xE6, 0x73,
+    0x96, 0xAC, 0x74, 0x22, 0xE7, 0xAD, 0x35, 0x85, 0xE2, 0xF9, 0x37, 0xE8, 0x1C, 0x75, 0xDF, 0x6E,
+    0x47, 0xF1, 0x1A, 0x71, 0x1D, 0x29, 0xC5, 0x89, 0x6F, 0xB7, 0x62, 0x0E, 0xAA, 0x18, 0xBE, 0x1B,
+    0xFC, 0x56, 0x3E, 0x4B, 0xC6, 0xD2, 0x79, 0x20, 0x9A, 0xDB, 0xC0, 0xFE, 0x78, 0xCD, 0x5A, 0xF4,
+    0x1F, 0xDD, 0xA8, 0x33, 0x88, 0x07, 0xC7, 0x31, 0xB1, 0x12, 0x10, 0x59, 0x27, 0x80, 0xEC, 0x5F,
+    0x60, 0x51, 0x7F, 0xA9, 0x19, 0xB5, 0x4A, 0x0D, 0x2D, 0xE5, 0x7A, 0x9F, 0x93, 0xC9, 0x9C, 0xEF,
+    0xA0, 0xE0, 0x3B, 0x4D, 0xAE, 0x2A, 0xF5, 0xB0, 0xC8, 0xEB, 0xBB, 0x3C, 0x83, 0x53, 0x99, 0x61,
+    0x17, 0x2B, 0x04, 0x7E, 0xBA, 0x77, 0xD6, 0x26, 0xE1, 0x69, 0x14, 0x63, 0x55, 0x21, 0x0C, 0x7D,
+)
+_AES_RCON = (0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1B, 0x36)
+
+
+def _xtime(a):
+    a &= 0xFF
+    return ((a << 1) ^ 0x1B) & 0xFF if a & 0x80 else (a << 1) & 0xFF
+
+
+def _gmul(a, b):
+    r = 0
+    while b:
+        if b & 1:
+            r ^= a
+        a = _xtime(a)
+        b >>= 1
+    return r
+
+
+def _expand_key(key):
+    w = [list(key[i:i + 4]) for i in range(0, 16, 4)]
+    for i in range(4, 44):
+        t = list(w[i - 1])
+        if i % 4 == 0:
+            t = t[1:] + t[:1]
+            t = [_AES_SBOX[x] for x in t]
+            t[0] ^= _AES_RCON[i // 4 - 1]
+        w.append([w[i - 4][j] ^ t[j] for j in range(4)])
+    return [bytes(sum(w[4 * r:4 * r + 4], [])) for r in range(11)]
+
+
+def _inv_shift_rows(s):
+    out = [0] * 16
+    for r in range(4):
+        for c in range(4):
+            out[r + 4 * c] = s[r + 4 * ((c - r) % 4)]
+    return out
+
+
+def _inv_mix_columns(s):
+    out = [0] * 16
+    for c in range(4):
+        a, b, d, e = s[4 * c], s[1 + 4 * c], s[2 + 4 * c], s[3 + 4 * c]
+        out[4 * c] = _gmul(a, 14) ^ _gmul(b, 11) ^ _gmul(d, 13) ^ _gmul(e, 9)
+        out[1 + 4 * c] = _gmul(a, 9) ^ _gmul(b, 14) ^ _gmul(d, 11) ^ _gmul(e, 13)
+        out[2 + 4 * c] = _gmul(a, 13) ^ _gmul(b, 9) ^ _gmul(d, 14) ^ _gmul(e, 11)
+        out[3 + 4 * c] = _gmul(a, 11) ^ _gmul(b, 13) ^ _gmul(d, 9) ^ _gmul(e, 14)
+    return out
+
+
+def _decrypt_block(block, round_keys):
+    s = list(block)
+    s = [s[i] ^ round_keys[10][i] for i in range(16)]
+    for rnd in range(9, 0, -1):
+        s = _inv_shift_rows(s)
+        s = [_AES_INV_SBOX[x] for x in s]
+        s = [s[i] ^ round_keys[rnd][i] for i in range(16)]
+        s = _inv_mix_columns(s)
+    s = _inv_shift_rows(s)
+    s = [_AES_INV_SBOX[x] for x in s]
+    s = [s[i] ^ round_keys[0][i] for i in range(16)]
+    return bytes(s)
+
+
+def _aes_cbc_decrypt(data, key, iv):
+    if not data or len(data) % 16 != 0:
+        return None
+    rk = _expand_key(key)
+    out = bytearray()
+    prev = iv
+    for off in range(0, len(data), 16):
+        blk = _decrypt_block(data[off:off + 16], rk)
+        out.extend(bytes(blk[i] ^ prev[i] for i in range(16)))
+        prev = data[off:off + 16]
+    if not out:
+        return None
+    pad = out[-1]
+    if pad < 1 or pad > 16 or out[-pad:] != bytes([pad]) * pad:
+        return None
+    return bytes(out[:-pad])
+
+
+def _decrypt_content(content):
+    if isinstance(content, dict) and content.get("encrypt") == 1 and content.get("encryptData"):
+        try:
+            raw = base64.b64decode(content["encryptData"])
+            plain = _aes_cbc_decrypt(raw, AES_KEY, AES_IV)
+            if plain is None:
+                return None
+            return json.loads(plain.decode("utf-8"))
+        except Exception:
+            return None
+    return content
+
+
+def _unwrap_envelope(content):
+    """个别端点解密后还是 {"error":0,"content":...} 再包一层，拆到内层。
+
+    分类、标签的解密结果是这种双层信封；列表/详情/搜索的解密结果
+    没有 error 键，原样返回。最多拆 3 层。
+    """
+    for _ in range(3):
+        if isinstance(content, dict) and content.get("error") == 0 and "content" in content:
+            content = content["content"]
+        else:
+            break
+    return content
 
 # 播放地址模板（油猴脚本 v1.1 全文核实，见文件头第 4 条；未验证能播）
 PLAYLIST_TMPL = (
@@ -190,11 +381,26 @@ def _abs(url):
 
 
 def _clean(text):
+    if text is None:
+        return ""
+    if not isinstance(text, str):
+        text = str(text)
     if not text:
         return ""
     text = re.sub(r"<[^>]+>", "", text)
     text = re.sub(r"\s+", " ", text)
     return text.strip(" \t\r\n\xa0")
+
+
+def _fmt_duration(sec):
+    """秒数（接口 duration 是整数秒）转成 分:秒，非法值返回空。"""
+    try:
+        sec = int(sec)
+    except Exception:
+        return ""
+    if sec <= 0:
+        return ""
+    return "%d:%02d" % (sec // 60, sec % 60)
 
 
 def _build_play_url(vid):
@@ -259,7 +465,7 @@ def _parse_items(content):
             for x in [
                 _clean(item.get("post_date", "")),
                 _clean(item.get("status", item.get("update_status", ""))),
-                _clean(item.get("duration", "")),
+                _fmt_duration(item.get("duration", "")),
             ]
             if x
         )
@@ -393,7 +599,7 @@ def _parse_detail(content, vid):
         for x in [
             _clean(content.get("post_date", "")),
             _clean(content.get("status", content.get("update_status", ""))),
-            _clean(content.get("duration", "")),
+            _fmt_duration(content.get("duration", "")),
         ]
         if x
     )
@@ -403,7 +609,12 @@ def _parse_detail(content, vid):
     else:
         dvd_id = ""
     lines = []
-    raw_lines = content.get("lines", content.get("play_lines", content.get("line_list", [])))
+    # 线路的真实字段是 cdn_lines（已核实）：[{idx, name, vip_only, locked}]
+    raw_lines = content.get("cdn_lines", [])
+    if not raw_lines:
+        raw_lines = content.get(
+            "lines", content.get("play_lines", content.get("line_list", []))
+        )
     if isinstance(raw_lines, list):
         for idx, line in enumerate(raw_lines):
             if isinstance(line, dict):
@@ -426,6 +637,10 @@ def _parse_detail(content, vid):
             eps = _parse_episodes(val)
             if eps:
                 break
+    type_name = ""
+    cats = content.get("categories", [])
+    if isinstance(cats, list) and cats and isinstance(cats[0], dict):
+        type_name = _clean(cats[0].get("title", cats[0].get("name", "")))
     return {
         "title": title,
         "intro": intro,
@@ -433,6 +648,9 @@ def _parse_detail(content, vid):
         "dvd_id": dvd_id,
         "lines": lines,
         "episodes": eps,
+        # 详情直接给的签名播放地址（k/t 约 5 小时有效，每次现取）
+        "video_url": content.get("video_url", "") or "",
+        "type_name": type_name,
     }
 
 
@@ -537,6 +755,8 @@ class Spider(_BaseSpider):
     quickSearch = 0
 
     def __init__(self):
+        # 第一次调通的站域名会记在这里复用，失效时重新轮询
+        self._api_base = ""
         try:
             import requests
 
@@ -562,39 +782,51 @@ class Spider(_BaseSpider):
             return ""
 
     def _api(self, path, params=None):
-        """调本站 JSON 接口。
+        """调本站 JSON 接口（2026-12-02 修好后的走法，见文件头第 3 条）：
 
-        GET {API}/api/{path}?{params}，返回信封里的 content；
-        error 不为 0、content 为空、解密串、超时、异常都返回 None。
-        实测：裸请求会被拒（error 9527），见文件头第 3 条。
+        GET {站域名}/api/{path}?{params}，必须走站自身域名的 /api/
+        代理，直连 api.yueseglobal.com 一律返回 error 9527。
+        响应信封 {"error":0,"content":...}；content 是
+        {"encrypt":1,"encryptData":...} 时按 bOR 逻辑 AES 解密，
+        解出来还可能是 {"error":0,"content":...} 再包一层，继续拆。
+        依次试各站域名，第一个返回 error 0 的记下来复用；
+        9527 表示该域名代理不通，换下一个；其它 error 表示接口
+        正常返回但没数据，直接返回 None，不再轮询。
         """
         if self._req is None:
             return None
-        try:
-            r = self._req.get(
-                "%s/api/%s" % (API, path),
-                params=params or {},
-                timeout=12,
-            )
-            data = r.json()
-        except Exception:
-            return None
-        if not isinstance(data, dict):
-            return None
-        try:
-            if int(data.get("error", -1)) != 0:
-                return None
-        except Exception:
-            return None
-        content = data.get("content", None)
-        if isinstance(content, str):
-            # 加密后 content 可能是 JSON 字符串，再解一次；
-            # 解不开说明是加密串，直接放弃
+        bases = []
+        if getattr(self, "_api_base", ""):
+            bases.append(self._api_base)
+        for b in BASES:
+            if b not in bases:
+                bases.append(b)
+        for base in bases:
             try:
-                content = json.loads(content)
+                r = self._req.get(
+                    "%s/api/%s" % (base, path),
+                    params=params or {},
+                    timeout=5,
+                )
+                data = r.json()
             except Exception:
+                continue
+            if not isinstance(data, dict):
+                continue
+            try:
+                err = int(data.get("error", -1))
+            except Exception:
+                continue
+            if err == 9527:
+                continue
+            if err != 0:
                 return None
-        return content
+            self._api_base = base
+            content = _decrypt_content(data.get("content", None))
+            if content is None:
+                return None
+            return _unwrap_envelope(content)
+        return None
 
     def _get_home_html(self):
         """轮流试几个站域名，取第一个含视频痕迹的首页 HTML。
@@ -700,13 +932,19 @@ class Spider(_BaseSpider):
                 "lines": [],
                 "episodes": [],
             }
-        # 有 dvd_id 且详情里没给分集时，再调 list_bydvd 取分集
+        # 有 dvd_id 且详情里没给分集时，再调 list_bydvd 取分集；
+        # dvd_id 为 0/空是单片，不调（字符串 "0" 在 Python 里是真值，
+        # 必须转成整数再比大小）
         eps = d["episodes"]
-        if not eps and d["dvd_id"]:
+        try:
+            dvd_num = int(d["dvd_id"] or 0)
+        except Exception:
+            dvd_num = 0
+        if not eps and dvd_num > 0:
             dvd = self._api(
                 "videos/list_bydvd",
                 {
-                    "dvd_id": d["dvd_id"],
+                    "dvd_id": dvd_num,
                     "page": 1,
                     "size": PAGE_SIZE,
                     "sort": "title_asc",
@@ -746,7 +984,7 @@ class Spider(_BaseSpider):
             "vod_pic": "",
             "vod_year": "",
             "vod_area": "",
-            "type_name": "",
+            "type_name": d.get("type_name", ""),
             "vod_remarks": d["remark"],
             "vod_content": d["intro"],
             "vod_play_from": "$$$".join(play_from),
@@ -765,15 +1003,41 @@ class Spider(_BaseSpider):
         return {"list": items}
 
     def playerContent(self, flag, id, vipFlags=None):
-        # id 是分集的 video_id（数字），按油猴脚本核实的模板拼地址；
-        # 模板未验证能播（CDN 本机连不上），id 不是数字时返回空。
-        # 先在播放页 HTML 里再找一次明文 m3u8/mp4（一般没有），
-        # 找不到就用模板拼，拼不出返回空地址（播不了）。
+        # 播放地址优先用详情里的 video_url（带 k/t 签名的真实 m3u8，
+        # 2026-12-02 实测返回 200 的 master.m3u8；签名约 5 小时有效，
+        # 每次播放现取）。详情里没有时，按当前线路名找 cdn_lines
+        # 的 idx 再调 videos/switch_line 换地址；都没有才按油猴
+        # 脚本模板拼，拼不出返回空地址（播不了）。
+        # 注意：未登录访客短时间内连取 video_url 会触发
+        # is_limit_over=1 返回空，闲置约 5 分钟恢复，也可换
+        # 网络或登录，不要只改解析。
         url = ""
         vid = str(id).strip()
-        m = re.search(r"(\d+)", vid)
-        if m:
-            url = _build_play_url(m.group(1))
+        content = self._api("videos/detail", {"id": vid})
+        d = _parse_detail(content, vid) if content is not None else None
+        if d is not None:
+            url = d.get("video_url", "") or ""
+        if not url and d is not None and d["lines"]:
+            # flag 是线路名（如"海外线路1"），按名找 idx
+            want = _clean_line_name(flag)
+            for line_no, line_name in d["lines"]:
+                if _clean_line_name(line_name) == want:
+                    try:
+                        line_idx = int(line_no)
+                    except Exception:
+                        line_idx = -1
+                    if line_idx >= 0:
+                        sw = self._api(
+                            "videos/switch_line",
+                            {"video_id": vid, "line_idx": line_idx},
+                        )
+                        if isinstance(sw, dict):
+                            url = sw.get("video_url", "") or ""
+                    break
+        if not url:
+            m = re.search(r"(\d+)", vid)
+            if m:
+                url = _build_play_url(m.group(1))
         if not url and vid.startswith("http"):
             html = self._get(vid)
             url = find_stream(html) if html else ""
