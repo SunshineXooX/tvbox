@@ -61,19 +61,19 @@
 #      master.m3u8?k=...&t=...（k/t 签名，约 5 小时有效，
 #      每次播放现取）。2026-12-02 实测该地址返回 200，
 #      内容是多码率 master.m3u8，播放已验通（本机 curl）。
-#      playerContent 先调详情拿 video_url；详情里没有
-#      时再按线路名调 videos/switch_line 换地址，都没有
-#      才按油猴脚本模板拼
-#      playlist-ys.ynuc5.com/.../playlist-v1-a1.m3u8
-#      （该 CDN 本机连不上，未验证，只作兜底）。
-#      注意：未登录访客取 video_url 有短时间窗口限制，
-#      短时间内连取几次后返回 is_limit_over=1、
-#      video_url 为空、cdn_lines 为空；闲置 300 秒后
-#      复测已恢复（2026-12-02 实测，两次间隔 60 秒都
-#      正常）。switch_line 也已验通：按线路 idx 换地址，
-#      如海外线路1 返回 english.usa-playstation.com
-#      的签名 m3u8。详情其余字段（标题、简介、分类、
-#      标签）不受限制影响。
+#      playerContent 分三档（v5，2026-12-02 学自别人写的同站爬虫）：
+#      缓存里有签名 video_url（1080p）直接用；没有就拼无签名
+#      b-cdn 模板 list-f1-v1-a1.m3u8（720p 上限，不调接口，
+#      2026-12-02 实测 playlist/密钥/分片都返回 200）；模板不通
+#      才调详情拿签名地址、switch_line 换线路、油猴模板兜底。
+#      注意：未登录访客取 video_url 有严格限流，分两层——每 IP
+#      每部片只能取一次、取完锁很久（同一部片 22 分钟未恢复）；
+#      成功取一次后约 1-2 分钟内再取任何片都被限
+#      （is_limit_over=1、video_url 为空、cdn_lines 为空，
+#      闲置约 100 秒后恢复）。switch_line 也已验通：按线路 idx
+#      换地址，如海外线路1 返回 english.usa-playstation.com
+#      的签名 m3u8。详情其余字段（标题、简介、分类、标签）
+#      不受限制影响。
 #   5. 封面图是 AES 加密文件（脚本注"实际为 aes 文件无法
 #      显示"；JS 里有 AES 解密与 /aes_image_cache），TVBox
 #      直接加载显示不了，vod_pic 一律留空。
@@ -89,10 +89,11 @@
 #   - 分类/列表/详情/搜索全走同源 /api/ 代理 + 响应 AES 解密；
 #     代理域名失效时依次试 BASES 里下一个，全部不通返回空，
 #     首页抓不到分类时回退到"首页推荐"一个分类。
-#   - 播放优先用详情里的 video_url（已验通，见上第 4 条）；
-#     未登录访客短时间内连取 video_url 会触发
-#     is_limit_over=1 返回空，闲置约 5 分钟恢复，
-#     也可换网络或登录。
+#   - 播放分三档：缓存签名地址（1080p）、无签名模板（720p，
+#     不调接口、限流无效）、调详情/换线路/旧模板兜底；
+#     未登录访客取 video_url 限流分两层（每部片取一次后锁
+#     很久；成功一次后约 1-2 分钟内再取也被限），也可换
+#     网络或登录。
 #   - 封面图是 AES 加密文件（.jpg.aes），TVBox 显示不了，
 #     vod_pic 一律留空。
 #   - 分集接口 videos/list_bydvd 未验证（抽查 34 部详情全是
@@ -417,6 +418,29 @@ def _build_play_url(vid):
     num = int(vid)
     folder = (num // 1000) * 1000
     return PLAYLIST_TMPL.format(folder=folder, vid=vid)
+
+
+def _build_unsigned_play_url(vid):
+    """拼无签名 b-cdn 播放地址（2026-12-02 学自别人写的同站爬虫）。
+
+    模板：https://yuese.b-cdn.net/hls/contents/videos/{folder}/{vid}/,
+    {vid}.mp4,{vid}_720p.mp4,.urlset/list-f1-v1-a1.m3u8（无 k/t 签名，
+    只有 720p 一档）。2026-12-02 本机实测：playlist、密钥文件
+    （vidensc-f1.key）、分片都返回 200；不调任何接口就能播，
+    访客限流对它无效；id 不是纯数字时返回空，不编地址。
+    """
+    if vid is None:
+        return ""
+    vid = str(vid).strip()
+    if not re.fullmatch(r"\d+", vid):
+        return ""
+    num = int(vid)
+    folder = (num // 1000) * 1000
+    return (
+        "https://yuese.b-cdn.net/hls/contents/videos/%d/%s/,"
+        "%s.mp4,%s_720p.mp4,.urlset/list-f1-v1-a1.m3u8"
+        % (folder, vid, vid, vid)
+    )
 
 
 def _as_list(content):
@@ -1025,21 +1049,39 @@ class Spider(_BaseSpider):
         return {"list": items}
 
     def playerContent(self, flag, id, vipFlags=None):
-        # 播放地址优先用详情里的 video_url（带 k/t 签名的真实 m3u8，
-        # 2026-12-02 实测返回 200 的 master.m3u8；签名约 5 小时有效，
-        # 每次播放现取）。详情里没有时，按当前线路名找 cdn_lines
-        # 的 idx 再调 videos/switch_line 换地址；都没有才按油猴
-        # 脚本模板拼，拼不出返回空地址（播不了）。
-        # 注意：未登录访客短时间内连取 video_url 会触发
-        # is_limit_over=1 返回空，闲置约 5 分钟恢复，也可换
-        # 网络或登录，不要只改解析。
-        # 详情已取过就不再重复请求：TVBox 点播放前刚调过
-        # detailContent，复用那次的结果，否则第二次请求
-        # 一定撞上限流，只能拿到备用模板地址。
-        url = ""
-        from_template = False
+        # 播放地址分三档（2026-12-02 v5，学自别人写的同站爬虫）：
+        # 1. 缓存里有详情的签名 video_url（1080p）就直接用，不再请求。
+        # 2. 无签名 b-cdn 模板 list-f1-v1-a1.m3u8（720p 上限）：不用调
+        #    任何接口就能拼出来，实测 playlist/密钥/分片都返回 200，
+        #    访客限流对它无效；先验活再交播放器。
+        # 3. 模板不通才走老路：调详情拿签名地址、switch_line 换线路、
+        #    油猴模板兜底，拿不到就返回原因 msg。
+        # 注意：未登录访客取 video_url 有严格限流，分两层——每 IP
+        # 每部片只能取一次、取完锁很久（同一部片 22 分钟未恢复），
+        # 成功取一次后约 1-2 分钟内再取任何片都被限（is_limit_over=1，
+        # 闲置约 100 秒后恢复）；所以第 2 档不调接口是关键。
         vid = str(id).strip()
         d = self._detail_cache.get(vid)
+        if d is not None and (d.get("video_url") or ""):
+            # 第 1 档：缓存签名地址（1080p）
+            return {
+                "parse": 0,
+                "playUrl": d["video_url"],
+                "url": d["video_url"],
+                "header": dict(UA),
+            }
+        # 第 2 档：无签名模板（720p），零接口调用
+        unsigned = _build_unsigned_play_url(vid)
+        if unsigned and self._probe_m3u8(unsigned):
+            return {
+                "parse": 0,
+                "playUrl": unsigned,
+                "url": unsigned,
+                "header": dict(UA),
+            }
+        # 第 3 档：老路（模板不通才调详情）
+        url = ""
+        from_template = False
         if d is None:
             content = self._api("videos/detail", {"id": vid})
             d = _parse_detail(content, vid) if content is not None else None
