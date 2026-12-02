@@ -935,8 +935,9 @@ class Spider(_BaseSpider):
         vid = str(ids[0])
         content = self._api("videos/detail", {"id": vid})
         d = _parse_detail(content, vid) if content is not None else None
-        if d is not None:
-            # 缓存详情供 playerContent 复用，避免二次请求触发限流
+        if d is not None and (d.get("video_url") or ""):
+            # 只缓存拿到真实地址的详情：被限流的空结果不能覆盖好缓存，
+            # 否则详情页多开一次就会把能播的地址弄丢
             self._detail_cache[vid] = d
             if len(self._detail_cache) > 20:
                 self._detail_cache.pop(next(iter(self._detail_cache)))
@@ -1042,7 +1043,8 @@ class Spider(_BaseSpider):
         if d is None:
             content = self._api("videos/detail", {"id": vid})
             d = _parse_detail(content, vid) if content is not None else None
-            if d is not None:
+            if d is not None and (d.get("video_url") or ""):
+                # 只缓存拿到真实地址的详情，空结果不覆盖好缓存
                 self._detail_cache[vid] = d
                 if len(self._detail_cache) > 20:
                     self._detail_cache.pop(next(iter(self._detail_cache)))
