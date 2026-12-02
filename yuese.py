@@ -76,15 +76,19 @@
 #      不受限制影响。
 #   5. 封面图是 AES 加密文件（脚本注"实际为 aes 文件无法
 #      显示"；JS 里有 AES 解密与 /aes_image_cache），TVBox
-#      直接加载显示不了；v6 起 vod_pic 包成 TVBox 本地代理
-#      地址（127.0.0.1:9978/proxy?do=py），localProxy 下载
-#      .aes 后解密再返回 JPEG：线上封面实测是 AES-128-ECB
-#      （文件内容是 Base64 文本，key "46cc793c53dc451b"，
-#      解出真 JPEG，40593 字节），ECB 不通兜底 CBC
-#      （key "yuese!niubia!666"，IV=文件前 16 字节）。
-#      解密在手机本机跑，纯 Python 解一张约 2~3 秒（本机实测），
-#      列表首次加载封面会慢一点，同一张只解一次；有 Crypto
-#      库时会快很多。
+#      直接加载显示不了。v6 试过 vod_pic 包成本机 localProxy
+#      地址解密，本机实测能解出 JPEG，但 Daniu 的 TVBox 上
+#      列表出来了封面仍是空白（本机代理没跑起来或不被该版本
+#      支持），所以 v7 改走 Cloudflare Worker：
+#      https://yuese-cover.niuniuniu5201213.workers.dev/?url=...
+#      Worker 下载 .aes 后解密返回 JPEG（代码在
+#      workspace/user/files/yuese-cover-worker/，纯 JS AES，
+#      与本文件同逻辑，FIPS 向量与两张真封面逐字节验过）。
+#      注意封面格式有两种：列表 320x180 缩略图实测是 CBC
+#      （key "yuese!niubia!666"，IV=文件前 16 字节）；ECB
+#      （文件是 Base64 文本，key "46cc793c53dc451b"）是在另一
+#      个 40593 字节的文件上验过的，Worker 里 ECB 优先、CBC
+#      兜底，两边都试。
 #   6. 镜像站 profanemajesty.com/detail/7738153.html 只有
 #      "影片资料、选集、剧情简介、立即播放、播放地址"和
 #      "更新至14集"字样，结构与本站不等，只作"本站有分集
@@ -103,8 +107,8 @@
 #     很久；成功一次后约 1-2 分钟内再取也被限），也可换
 #     网络或登录。
 #   - 封面图是 AES 加密文件（.jpg.aes），直接给 TVBox 显示不了；
-#     vod_pic 走 localProxy 本机解密（ECB 优先、CBC 兜底），
-#     解密失败时该条目无图，其余功能不受影响。
+#     vod_pic 走 Cloudflare Worker 解密（ECB 优先、CBC 兜底），
+#     Worker 不通或解密失败时该条目无图，其余功能不受影响。
 #   - 分集接口 videos/list_bydvd 未验证（抽查 34 部详情全是
 #     dvd_id=0 的单片）；线路 cdn_lines 已核实，VIP 线路
 #     （vip_only/locked=1）未登录可能播不了；登录接口本 py
@@ -149,8 +153,11 @@ AES_IV = b"LqzCOd16vnYhOHTz"
 # ECB key "46cc793c53dc451b"；CBC 兜底 key "yuese!niubia!666"，IV=文件前 16 字节
 _IMG_KEY_ECB = b"46cc793c53dc451b"
 _IMG_KEY_CBC = b"yuese!niubia!666"
-# TVBox 本机图片代理（与 megapsite.py 同款写法）：vod_pic 指到这里，
-# TVBox 回调本文件的 localProxy 下载解密
+# 封面解密代理（Cloudflare Worker，v7 起 vod_pic 指到这里）：
+# Worker 下载 .aes 后解密返回 JPEG；本机 localProxy 写法（v6）
+# 在 Daniu 的 TVBox 上不出图，已弃用，localProxy 方法保留作兜底
+COVER_PROXY = "https://yuese-cover.niuniuniu5201213.workers.dev"
+# TVBox 本机图片代理（v6 用法，已弃用，见上）
 PROXY_PATH = "http://127.0.0.1:9978/proxy?do=py"
 UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -567,11 +574,11 @@ def _as_list(content):
 
 
 def _wrap_pic(pic_url):
-    """封面地址包成 TVBox 本地代理地址，由 localProxy 下载解密后返回 JPEG。"""
+    """封面地址包成 Worker 解密地址，由 Cloudflare Worker 下载解密后返回 JPEG。"""
     if not pic_url:
         return ""
-    return "%s&type=img&url=%s" % (
-        PROXY_PATH,
+    return "%s?url=%s" % (
+        COVER_PROXY,
         urllib.parse.quote(_abs(pic_url), safe=""),
     )
 
@@ -581,8 +588,9 @@ def _parse_items(content):
 
     条目字段（main.dart.js 与油猴脚本核实）：video_id、title、
     post_date、web_link、video_img。video_img 是 AES 加密文件，
-    直接给 TVBox 显示不了，所以 vod_pic 包成 localProxy 地址，
-    由 localProxy 下载解密后返回 JPEG；标题取不到时用 video_id 兜底。
+    直接给 TVBox 显示不了，所以 vod_pic 包成 Worker 解密地址，
+    由 Cloudflare Worker 下载解密后返回 JPEG；标题取不到时用
+    video_id 兜底。
     """
     videos = []
     seen = set()
@@ -723,7 +731,7 @@ def _parse_detail(content, vid):
     """解析 videos/detail 的 content。
 
     字段（油猴脚本核实）：video_id、title、post_date、web_link、
-    video_img（AES 文件，详情页封面走 localProxy 解密显示）；
+    video_img（AES 文件，详情页封面走 Worker 解密显示）；
     其余字段按常见名宽容取：
     content/intro/description、status、dvd_id、lines。
     返回 dict：title / intro / remark / dvd_id / lines / episodes。
@@ -800,7 +808,7 @@ def _parse_detail(content, vid):
         # 访客限流标志：短时间连取 video_url 会变 1，同时 video_url 为空
         "is_limit_over": 1 if content.get("is_limit_over") else 0,
         "type_name": type_name,
-        # 封面 AES 文件原地址，详情页 vod_pic 走 localProxy 解密显示
+        # 封面 AES 文件原地址，详情页 vod_pic 走 Worker 解密显示
         "video_img": content.get("video_img", content.get("cover", "")) or "",
     }
 
@@ -1288,8 +1296,10 @@ class Spider(_BaseSpider):
         }
 
     def localProxy(self, param):
-        # TVBox 请求 vod_pic 里的 127.0.0.1:9978/proxy?do=py 地址时
-        # 回调到这里：按 url 参数下载 .aes 封面，解密后返回 JPEG。
+        # v6 的本机代理写法：TVBox 请求 vod_pic 里的
+        # 127.0.0.1:9978/proxy?do=py 地址时回调到这里，按 url 参数
+        # 下载 .aes 封面，解密后返回 JPEG。v7 起 vod_pic 改走
+        # Worker，这里保留作兜底。
         params = param
         if isinstance(params, str):
             try:
