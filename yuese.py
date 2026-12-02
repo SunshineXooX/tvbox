@@ -76,7 +76,15 @@
 #      不受限制影响。
 #   5. 封面图是 AES 加密文件（脚本注"实际为 aes 文件无法
 #      显示"；JS 里有 AES 解密与 /aes_image_cache），TVBox
-#      直接加载显示不了，vod_pic 一律留空。
+#      直接加载显示不了；v6 起 vod_pic 包成 TVBox 本地代理
+#      地址（127.0.0.1:9978/proxy?do=py），localProxy 下载
+#      .aes 后解密再返回 JPEG：线上封面实测是 AES-128-ECB
+#      （文件内容是 Base64 文本，key "46cc793c53dc451b"，
+#      解出真 JPEG，40593 字节），ECB 不通兜底 CBC
+#      （key "yuese!niubia!666"，IV=文件前 16 字节）。
+#      解密在手机本机跑，纯 Python 解一张约 2~3 秒（本机实测），
+#      列表首次加载封面会慢一点，同一张只解一次；有 Crypto
+#      库时会快很多。
 #   6. 镜像站 profanemajesty.com/detail/7738153.html 只有
 #      "影片资料、选集、剧情简介、立即播放、播放地址"和
 #      "更新至14集"字样，结构与本站不等，只作"本站有分集
@@ -94,8 +102,9 @@
 #     未登录访客取 video_url 限流分两层（每部片取一次后锁
 #     很久；成功一次后约 1-2 分钟内再取也被限），也可换
 #     网络或登录。
-#   - 封面图是 AES 加密文件（.jpg.aes），TVBox 显示不了，
-#     vod_pic 一律留空。
+#   - 封面图是 AES 加密文件（.jpg.aes），直接给 TVBox 显示不了；
+#     vod_pic 走 localProxy 本机解密（ECB 优先、CBC 兜底），
+#     解密失败时该条目无图，其余功能不受影响。
 #   - 分集接口 videos/list_bydvd 未验证（抽查 34 部详情全是
 #     dvd_id=0 的单片）；线路 cdn_lines 已核实，VIP 线路
 #     （vip_only/locked=1）未登录可能播不了；登录接口本 py
@@ -108,11 +117,19 @@
 
 import json
 import re
+import urllib.parse
 
 try:
     from base.spider import Spider as _BaseSpider
 except Exception:
     _BaseSpider = object
+
+try:
+    # 封面 ECB 解密的快路径：有 Crypto 库时用它，没有就走纯 Python；
+    # TVBox 环境不保证有 Crypto 库，导入失败绝不能影响爬虫
+    from Crypto.Cipher import AES as _CryptoAES
+except Exception:
+    _CryptoAES = None
 
 # 站域名轮换：API 必须走站自身域名的 /api/ 代理（见文件头第 3 条），
 # 直连 https://api.yueseglobal.com 一律返回 error 9527
@@ -128,6 +145,13 @@ BASE = BASES[0]
 # key 与 IV 都是 "LqzCOd16vnYhOHTz" 的 UTF-8，共 16 字节）
 AES_KEY = b"LqzCOd16vnYhOHTz"
 AES_IV = b"LqzCOd16vnYhOHTz"
+# 封面 .aes 的解密密钥（两份别人写的同站爬虫核实，线上封面是 ECB）：
+# ECB key "46cc793c53dc451b"；CBC 兜底 key "yuese!niubia!666"，IV=文件前 16 字节
+_IMG_KEY_ECB = b"46cc793c53dc451b"
+_IMG_KEY_CBC = b"yuese!niubia!666"
+# TVBox 本机图片代理（与 megapsite.py 同款写法）：vod_pic 指到这里，
+# TVBox 回调本文件的 localProxy 下载解密
+PROXY_PATH = "http://127.0.0.1:9978/proxy?do=py"
 UA = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -243,6 +267,18 @@ def _decrypt_block(block, round_keys):
     return bytes(s)
 
 
+def _strip_pad(data):
+    """去 PKCS7 填充；填充不对返回 None。"""
+    if not data:
+        return None
+    pad = data[-1]
+    if pad < 1 or pad > 16 or len(data) < pad:
+        return None
+    if data[-pad:] != bytes([pad]) * pad:
+        return None
+    return data[:-pad]
+
+
 def _aes_cbc_decrypt(data, key, iv):
     if not data or len(data) % 16 != 0:
         return None
@@ -253,12 +289,82 @@ def _aes_cbc_decrypt(data, key, iv):
         blk = _decrypt_block(data[off:off + 16], rk)
         out.extend(bytes(blk[i] ^ prev[i] for i in range(16)))
         prev = data[off:off + 16]
-    if not out:
+    return _strip_pad(bytes(out))
+
+
+def _aes_ecb_decrypt(data, key):
+    """AES-128-ECB 解密，返回去填充后的明文，失败返回 None。
+
+    有 Crypto 库时走它（快得多），没有就用本文件自带的纯 Python
+    单块解密（与 CBC 共用 _decrypt_block）。
+    """
+    if not data or len(data) % 16 != 0:
         return None
-    pad = out[-1]
-    if pad < 1 or pad > 16 or out[-pad:] != bytes([pad]) * pad:
+    if _CryptoAES is not None:
+        try:
+            return _strip_pad(_CryptoAES.new(key, _CryptoAES.MODE_ECB).decrypt(data))
+        except Exception:
+            pass
+    rk = _expand_key(key)
+    out = bytearray()
+    for off in range(0, len(data), 16):
+        out.extend(_decrypt_block(data[off:off + 16], rk))
+    return _strip_pad(bytes(out))
+
+
+def _cover_plain_to_jpeg(pt):
+    """解密后的明文转 JPEG 字节：直接是 JPEG，或 data:URL 里的 Base64。"""
+    if not pt:
         return None
-    return bytes(out[:-pad])
+    if pt[:2] == b"\xff\xd8":
+        return pt
+    try:
+        s = pt.decode("utf-8", "ignore")
+    except Exception:
+        return None
+    if s.startswith("data:image"):
+        _, _, b64 = s.partition(",")
+        try:
+            img = base64.b64decode(b64.strip())
+        except Exception:
+            return None
+        if img[:2] == b"\xff\xd8":
+            return img
+    return None
+
+
+def _decrypt_cover_bytes(raw):
+    """把 .aes 封面文件解成 JPEG 字节；失败返回 None。
+
+    线上封面实测是 ECB：文件内容是 Base64 文本，先解 Base64，
+    再 AES-128-ECB（key "46cc793c53dc451b"）；ECB 不通时再试
+    CBC（key "yuese!niubia!666"，IV=文件前 16 字节）。
+    """
+    if not raw:
+        return None
+    cands = []
+    try:
+        text = raw.decode("ascii").strip()
+        text += "=" * (-len(text) % 4)
+        cands.append(base64.b64decode(text))
+    except Exception:
+        pass
+    cands.append(raw)
+    for data in cands:
+        if len(data) % 16 != 0:
+            continue
+        pt = _aes_ecb_decrypt(data, _IMG_KEY_ECB)
+        if pt:
+            img = _cover_plain_to_jpeg(pt)
+            if img is not None:
+                return img
+    if len(raw) >= 32:
+        pt = _aes_cbc_decrypt(raw[16:], _IMG_KEY_CBC, raw[:16])
+        if pt:
+            img = _cover_plain_to_jpeg(pt)
+            if img is not None:
+                return img
+    return None
 
 
 def _decrypt_content(content):
@@ -460,12 +566,23 @@ def _as_list(content):
     return []
 
 
+def _wrap_pic(pic_url):
+    """封面地址包成 TVBox 本地代理地址，由 localProxy 下载解密后返回 JPEG。"""
+    if not pic_url:
+        return ""
+    return "%s&type=img&url=%s" % (
+        PROXY_PATH,
+        urllib.parse.quote(_abs(pic_url), safe=""),
+    )
+
+
 def _parse_items(content):
     """解析列表接口的 content，返回 TVBox vod 列表。
 
     条目字段（main.dart.js 与油猴脚本核实）：video_id、title、
     post_date、web_link、video_img。video_img 是 AES 加密文件，
-    TVBox 显示不了，vod_pic 留空；标题取不到时用 video_id 兜底。
+    直接给 TVBox 显示不了，所以 vod_pic 包成 localProxy 地址，
+    由 localProxy 下载解密后返回 JPEG；标题取不到时用 video_id 兜底。
     """
     videos = []
     seen = set()
@@ -497,7 +614,12 @@ def _parse_items(content):
             {
                 "vod_id": vid,
                 "vod_name": name,
-                "vod_pic": "",
+                "vod_pic": _wrap_pic(
+                    item.get(
+                        "video_img",
+                        item.get("cover", item.get("pic", item.get("img", ""))),
+                    )
+                ),
                 "vod_remarks": remark,
             }
         )
@@ -601,7 +723,8 @@ def _parse_detail(content, vid):
     """解析 videos/detail 的 content。
 
     字段（油猴脚本核实）：video_id、title、post_date、web_link、
-    video_img（AES 文件，封面留空）；其余字段按常见名宽容取：
+    video_img（AES 文件，详情页封面走 localProxy 解密显示）；
+    其余字段按常见名宽容取：
     content/intro/description、status、dvd_id、lines。
     返回 dict：title / intro / remark / dvd_id / lines / episodes。
     """
@@ -677,6 +800,8 @@ def _parse_detail(content, vid):
         # 访客限流标志：短时间连取 video_url 会变 1，同时 video_url 为空
         "is_limit_over": 1 if content.get("is_limit_over") else 0,
         "type_name": type_name,
+        # 封面 AES 文件原地址，详情页 vod_pic 走 localProxy 解密显示
+        "video_img": content.get("video_img", content.get("cover", "")) or "",
     }
 
 
@@ -787,6 +912,8 @@ class Spider(_BaseSpider):
         # 未登录访客连取两次 video_url 第二次就触发限流，
         # 所以详情只取一次，播放直接复用缓存
         self._detail_cache = {}
+        # 封面解密缓存：同一张图只解密一次，最多 20 张
+        self._cover_cache = {}
         try:
             import requests
 
@@ -810,6 +937,18 @@ class Spider(_BaseSpider):
             return r.text
         except Exception:
             return ""
+
+    def _get_bytes(self, url):
+        """取一个地址的原始字节（封面 .aes 用）；失败返回 b""。"""
+        if self._req is None:
+            return b""
+        try:
+            r = self._req.get(url, timeout=10)
+            if r.status_code == 200:
+                return r.content or b""
+        except Exception:
+            pass
+        return b""
 
     def _probe_m3u8(self, url):
         """快验 m3u8 地址是否通：Range 取前 1KB，200/206 且含 #EXTM3U 才算通。"""
@@ -1027,7 +1166,7 @@ class Spider(_BaseSpider):
         vod = {
             "vod_id": vid,
             "vod_name": d["title"],
-            "vod_pic": "",
+            "vod_pic": _wrap_pic(d.get("video_img", "")),
             "vod_year": "",
             "vod_area": "",
             "type_name": d.get("type_name", ""),
@@ -1149,7 +1288,39 @@ class Spider(_BaseSpider):
         }
 
     def localProxy(self, param):
-        return [200, "video/MP2T", None, ""]
+        # TVBox 请求 vod_pic 里的 127.0.0.1:9978/proxy?do=py 地址时
+        # 回调到这里：按 url 参数下载 .aes 封面，解密后返回 JPEG。
+        params = param
+        if isinstance(params, str):
+            try:
+                params = dict(urllib.parse.parse_qsl(params))
+            except Exception:
+                params = {}
+        if not isinstance(params, dict):
+            params = {}
+        url = params.get("url", "")
+        if not url:
+            return [404, "text/plain; charset=utf-8", b"Missing url parameter"]
+        real_url = urllib.parse.unquote(url)
+        cached = self._cover_cache.get(real_url)
+        if cached is None:
+            raw = self._get_bytes(real_url)
+            if not raw:
+                cached = None
+            elif raw[:3] == b"\xff\xd8\xff":
+                cached = ("image/jpeg", raw)
+            elif raw[:4] == b"\x89PNG":
+                cached = ("image/png", raw)
+            else:
+                img = _decrypt_cover_bytes(raw)
+                cached = ("image/jpeg", img) if img else None
+            if cached is not None:
+                if len(self._cover_cache) >= 20:
+                    self._cover_cache.pop(next(iter(self._cover_cache)))
+                self._cover_cache[real_url] = cached
+        if cached is None:
+            return [404, "text/plain; charset=utf-8", b"Cover decrypt failed"]
+        return [200, cached[0], cached[1]]
 
     def isVideoFormat(self, url):
         return ".m3u8" in url or ".mp4" in url
