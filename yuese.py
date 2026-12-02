@@ -650,6 +650,8 @@ def _parse_detail(content, vid):
         "episodes": eps,
         # 详情直接给的签名播放地址（k/t 约 5 小时有效，每次现取）
         "video_url": content.get("video_url", "") or "",
+        # 访客限流标志：短时间连取 video_url 会变 1，同时 video_url 为空
+        "is_limit_over": 1 if content.get("is_limit_over") else 0,
         "type_name": type_name,
     }
 
@@ -757,6 +759,10 @@ class Spider(_BaseSpider):
     def __init__(self):
         # 第一次调通的站域名会记在这里复用，失效时重新轮询
         self._api_base = ""
+        # 详情缓存：TVBox 先调 detailContent 再调 playerContent，
+        # 未登录访客连取两次 video_url 第二次就触发限流，
+        # 所以详情只取一次，播放直接复用缓存
+        self._detail_cache = {}
         try:
             import requests
 
@@ -780,6 +786,16 @@ class Spider(_BaseSpider):
             return r.text
         except Exception:
             return ""
+
+    def _probe_m3u8(self, url):
+        """快验 m3u8 地址是否通：Range 取前 1KB，200/206 且含 #EXTM3U 才算通。"""
+        try:
+            if self._req is None:
+                return False
+            pr = self._req.get(url, headers={"Range": "bytes=0-1023"}, timeout=5)
+            return pr.status_code in (200, 206) and b"#EXTM3U" in (pr.content or b"")[:1024]
+        except Exception:
+            return False
 
     def _api(self, path, params=None):
         """调本站 JSON 接口（2026-12-02 修好后的走法，见文件头第 3 条）：
@@ -919,6 +935,11 @@ class Spider(_BaseSpider):
         vid = str(ids[0])
         content = self._api("videos/detail", {"id": vid})
         d = _parse_detail(content, vid) if content is not None else None
+        if d is not None:
+            # 缓存详情供 playerContent 复用，避免二次请求触发限流
+            self._detail_cache[vid] = d
+            if len(self._detail_cache) > 20:
+                self._detail_cache.pop(next(iter(self._detail_cache)))
         if d is None:
             # 接口不通时试 HTML 详情页（Flutter 壳里一般没有内容）
             html = self._get("%s/video/%s" % (BASE, vid))
@@ -1011,10 +1032,20 @@ class Spider(_BaseSpider):
         # 注意：未登录访客短时间内连取 video_url 会触发
         # is_limit_over=1 返回空，闲置约 5 分钟恢复，也可换
         # 网络或登录，不要只改解析。
+        # 详情已取过就不再重复请求：TVBox 点播放前刚调过
+        # detailContent，复用那次的结果，否则第二次请求
+        # 一定撞上限流，只能拿到备用模板地址。
         url = ""
+        from_template = False
         vid = str(id).strip()
-        content = self._api("videos/detail", {"id": vid})
-        d = _parse_detail(content, vid) if content is not None else None
+        d = self._detail_cache.get(vid)
+        if d is None:
+            content = self._api("videos/detail", {"id": vid})
+            d = _parse_detail(content, vid) if content is not None else None
+            if d is not None:
+                self._detail_cache[vid] = d
+                if len(self._detail_cache) > 20:
+                    self._detail_cache.pop(next(iter(self._detail_cache)))
         if d is not None:
             url = d.get("video_url", "") or ""
         if not url and d is not None and d["lines"]:
@@ -1038,9 +1069,34 @@ class Spider(_BaseSpider):
             m = re.search(r"(\d+)", vid)
             if m:
                 url = _build_play_url(m.group(1))
+                from_template = True
         if not url and vid.startswith("http"):
             html = self._get(vid)
             url = find_stream(html) if html else ""
+        if not url:
+            # 没拿到地址时告诉壳原因，别让播放器去啃空地址
+            if d is not None and d.get("is_limit_over"):
+                msg = "访客限流，等约 5 分钟再试一次"
+            else:
+                msg = "没有拿到播放地址，换条线路或稍后再试"
+            return {
+                "parse": 0,
+                "playUrl": "",
+                "url": "",
+                "header": dict(UA),
+                "msg": msg,
+            }
+        if from_template:
+            # 模板地址先验一下再交播放器：不通就直说，别让
+            # MPV/Exo 对着坏地址报“暂时无法播放”
+            if not self._probe_m3u8(url):
+                return {
+                    "parse": 0,
+                    "playUrl": "",
+                    "url": "",
+                    "header": dict(UA),
+                    "msg": "备用地址不通，等约 5 分钟再试一次",
+                }
         return {
             "parse": 0,
             "playUrl": url,
