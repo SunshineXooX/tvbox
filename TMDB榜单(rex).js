@@ -1,20 +1,19 @@
-// TMDB 榜单 - Rex 模块 v1.0.0
+// TMDB 榜单 - Rex 模块 v1.1.0
 // 数据走自建 CF Worker 中转，不直连 api.themoviedb.org：
 //   Worker https://tmdb.daniuoxxo.dpdns.org（tmdb-proxy，213 账号）
 //   列表 /api/trending/movie/week、/api/movie/upcoming、/api/movie/popular…
 //   海报 /image/t/p/w500/<poster_path>，也走 Worker，不直连 image.tmdb.org
-// TMDB 只给元数据（简介/评分/上映日），没有播放地址：
-//   这个模块是榜单浏览用的，点进详情看介绍，想播去影视Home搜片名。
-//   loadResource 返回空，不提供播放。
-// 行：过去7天最受欢迎电影 / 即将上映 / 过去7天最受欢迎电视 / 热门电影 / 热门剧集
+// 播放：TMDB 只给元数据，点播放时拿中文片名去瓜子/小小搜同名片，
+//   搜到了就播那家的直链 m3u8，没搜到就播不了（详情页会写明）。
+// v1.1.0：详情页与播放键接通瓜子/小小片源。
 
 var WidgetMetadata = {
     id: "noor.tmdb",
     title: "TMDB 榜单",
-    description: "TMDB 榜单浏览：过去7天最受欢迎、即将上映、热门电影剧集（只看榜单，不含播放）",
+    description: "TMDB 榜单浏览：过去7天最受欢迎、即将上映、热门电影剧集；点播放按片名去瓜子/小小找源",
     author: "Noor",
     site: "https://www.themoviedb.org",
-    version: "1.0.0",
+    version: "1.1.0",
     requiredVersion: "0.0.1",
     detailCacheDuration: 3600,
     modules: [
@@ -178,6 +177,163 @@ async function loadList(params) {
     return items;
 }
 
+// ---------------- 播放：拿 TMDB 片名去瓜子/小小搜源 ----------------
+// TMDB 没有播放地址；详情页点播放时，用中文片名在瓜子+小小里找同名片，
+// 找到就播那家的直链 m3u8。只认片名完全一致（去标点空格后比对），
+// 有年份的优先同一年份，没找到就返回空（播不了）。
+
+var GZ_API = "https://haiwaiapi.1fc8ab0.com";
+var XX_API = "https://xxys.me/api/app/provide/vod";
+
+async function playGzPost(path, body) {
+    try {
+        var response = await Widget.http.post(GZ_API + path, body, {
+            headers: { "Content-Type": "application/json", "User-Agent": UA }
+        });
+        var json = tmdbParseJson(response.data);
+        if (!json || json.code !== 200) return null;
+        return json.data || null;
+    } catch (e) { return null; }
+}
+
+async function playXxGet(url) {
+    try {
+        var response = await Widget.http.get(url, {
+            headers: { "User-Agent": UA, Referer: "https://xxys.me/" }
+        });
+        return tmdbParseJson(response.data);
+    } catch (e) { return null; }
+}
+
+function playNorm(s) {
+    return String(s || "").replace(/[\s·•・:：\-—_()（）《》「」『』\[\]【】,，。.!！?？'"“”]/g, "").toLowerCase();
+}
+
+function playPick(list, title, year) {
+    // 匹配顺序：片名+年份都对 > 片名对 > 片名+“第一季/第二季”后缀+年份对 > 片名+后缀。
+    // 瓜子常把剧标成“嗜血法医：杀魔复生第一季”，TMDB 只有“嗜血法医：杀魔复生”，
+    // 所以第二轮放宽到“候选片名以想要的片名开头”。
+    var want = playNorm(title);
+    if (!want) return null;
+    function yearOk(it) { return year && it.year && String(it.year).slice(0, 4) === String(year).slice(0, 4); }
+    // 排除预告/解说类条目：没上映的片瓜子只有“复仇者联盟5：毁灭之日预告”“沙丘3预告”，
+    // 点播放给用户一个预告片是误导，不如显示播不了。
+    function isJunk(t) { return /预告|预告片|trailer|先导|花絮|解说|盘点|混剪/i.test(t || ""); }
+    var exact = null;
+    for (var i = 0; i < list.length; i++) {
+        if (isJunk(list[i].title)) continue;
+        if (playNorm(list[i].title) !== want) continue;
+        if (yearOk(list[i])) return list[i];
+        if (!exact) exact = list[i];
+    }
+    var pre = null;
+    for (var j = 0; j < list.length; j++) {
+        if (isJunk(list[j].title)) continue;
+        var m = playNorm(list[j].title);
+        if (m === want || m.indexOf(want) !== 0) continue;
+        if (yearOk(list[j])) return list[j];
+        if (!pre) pre = list[j];
+    }
+    return exact || pre;
+}
+
+async function playGzSearch(keyword) {
+    var data = await playGzPost("/Pc/Search/GetConditionList", {
+        phone_type: 3, tid: 0, area: 0, year: 0, sort: "d_id",
+        keywords: keyword, page: 1, pageSize: 30
+    });
+    if (!data || !data.list) return [];
+    return data.list.map(function (v) {
+        return { id: String(v.vod_id || v.id || ""), title: v.vod_name || v.c_name || v.name || "", year: v.vod_year || "" };
+    }).filter(function (x) { return x.id && x.title; });
+}
+
+async function playXxSearch(keyword) {
+    var data = await playXxGet(XX_API + "?ac=list&wd=" + encodeURIComponent(keyword) + "&pg=1");
+    if (!data || data.code !== 1 || !data.list) return [];
+    return data.list.map(function (v) {
+        return { id: String(v.vod_id || ""), title: v.vod_name || "", year: v.vod_year || "" };
+    }).filter(function (x) { return x.id && x.title; });
+}
+
+async function playGzEpisodes(vodId) {
+    var data = await playGzPost("/Pc/Resource/GetOnePlayList", {
+        phone_type: 3, vod_id: String(vodId), page: 1, pageSize: 200
+    });
+    if (!data || !data.urls) return [];
+    var eps = [];
+    for (var i = 0; i < data.urls.length; i++) {
+        var row = data.urls[i];
+        var url = row.url || row.play_url || row.vurl;
+        if (!url) continue;
+        var sort = parseInt(row.sort, 10) || (eps.length + 1);
+        var name = String(row.name || "").replace(/[$#]/g, "") || ("第" + sort + "集");
+        eps.push({ id: "gz:" + vodId + "-" + sort, type: "url", title: name, mediaType: "tv", link: url, videoUrl: url, episode: sort, playerType: "app" });
+    }
+    eps.sort(function (a, b) { return a.episode - b.episode; });
+    return eps;
+}
+
+async function playXxEpisodes(vodId) {
+    var data = await playXxGet(XX_API + "?ac=detail&ids=" + encodeURIComponent(vodId));
+    if (!data || !data.list || !data.list.length) return [];
+    var vod = data.list[0];
+    var groups = String(vod.vod_play_url || "").split("$$$");
+    if (!groups.length || !groups[0]) return [];
+    var parts = groups[0].split("#");
+    var eps = [];
+    for (var i = 0; i < parts.length; i++) {
+        var seg = parts[i].split("$");
+        if (seg.length < 2 || !seg[1]) continue;
+        var name = seg[0] || ("第" + (i + 1) + "集");
+        var num = parseInt((name.match(/(\d+)/) || [0, i + 1])[1], 10) || (i + 1);
+        eps.push({ id: "xx:" + vodId + "-" + num, type: "url", title: name, mediaType: (Number(vod.type_id) === 1 || Number(vod.type_id) === 6) ? "movie" : "tv", link: seg[1], videoUrl: seg[1], episode: num, playerType: "app" });
+    }
+    return eps;
+}
+
+async function playResolve(titles, year) {
+    // titles: 候选片名数组（中文名优先，再试原名）；先瓜子后小小，各搜一次
+    var cands = (Array.isArray(titles) ? titles : [titles]).filter(function (t) { return t; });
+    for (var c = 0; c < cands.length; c++) {
+        var title = cands[c];
+        var gz = [];
+        var xx = [];
+        try { gz = await playGzSearch(title); } catch (e) { gz = []; }
+        try { xx = await playXxSearch(title); } catch (e) { xx = []; }
+        var pick = playPick(gz, title, year);
+        if (pick) {
+            var eps = await playGzEpisodes(pick.id);
+            if (eps.length) return { source: "瓜子", episodes: eps };
+        }
+        var pick2 = playPick(xx, title, year);
+        if (pick2) {
+            var eps2 = await playXxEpisodes(pick2.id);
+            if (eps2.length) return { source: "小小", episodes: eps2 };
+        }
+    }
+    return null;
+}
+
+async function tmdbTitles(kind, id, data) {
+    // 候选片名：详情标题 + 各中文译名（zh-CN/zh-TW/zh-HK）+ 原名。
+    // TMDB 详情标题和榜单标题有时是不同译名（比如详情叫“三位一体：核灭边缘”，
+    // 榜单叫“核潜密令”，瓜子用的是后者），只搜一个译名会漏。
+    var titles = [];
+    function add(t) { if (t && titles.indexOf(t) < 0) titles.push(t); }
+    add(data.title || data.name);
+    add(data.original_title || data.original_name);
+    try {
+        var tr = await tmdbGet(kind + "/" + id + "/translations", {});
+        var list = (tr && tr.translations) || [];
+        for (var i = 0; i < list.length; i++) {
+            var iso = list[i].iso_639_1 || "";
+            if (iso.indexOf("zh") === 0) add((list[i].data || {}).name);
+        }
+    } catch (e) {}
+    return titles;
+}
+
 async function loadDetail(link) {
     if (!link || link.indexOf("tmdb:") !== 0) return null;
     var parts = link.split(":");
@@ -196,6 +352,16 @@ async function loadDetail(link) {
         data.status || ""
     ].filter(function (x) { return x; }).join(" · ");
     item.description = [extra, data.overview || item.description].filter(function (x) { return x; }).join("\n");
+    // 接通播放：按片名去瓜子/小小找同名片，找到了详情页直接出选集
+    var play = null;
+    try { play = await playResolve(await tmdbTitles(kind, id, data), item.releaseDate); } catch (e) { play = null; }
+    if (play && play.episodes.length) {
+        item.episodeItems = play.episodes;
+        item.videoUrl = play.episodes[0].videoUrl;
+        item.description = "可播（" + play.source + "）\n" + item.description;
+    } else {
+        item.description = "瓜子/小小里暂时没这部，播不了\n" + item.description;
+    }
     return item;
 }
 
@@ -218,6 +384,15 @@ async function search(params) {
 }
 
 async function loadResource(link) {
-    // TMDB 不提供播放地址：榜单只做浏览，返回空
-    return [];
+    // 详情页播放键：按 TMDB id 取片名，再去瓜子/小小找同名片源
+    if (!link || link.indexOf("tmdb:") !== 0) return [];
+    var parts = link.split(":");
+    if (!parts[1] || !parts[2]) return [];
+    var data = null;
+    try { data = await tmdbGet(parts[1] + "/" + parts[2], {}); } catch (e) { data = null; }
+    if (!data || !data.id) return [];
+    var title = data.title || data.name || "";
+    var year = data.release_date || data.first_air_date || "";
+    var play = await playResolve(await tmdbTitles(parts[1], parts[2], data), year);
+    return play ? play.episodes : [];
 }
