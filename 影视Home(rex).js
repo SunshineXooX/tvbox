@@ -1,7 +1,8 @@
-// 影视Home - 瓜子 + 小小影视 二合一 Rex 模块 v1.0.0
+// 影视Home - 瓜子 + 小小影视 二合一 Rex 模块 v1.1.0
 // 一个模块，两个源：列表/搜索同时调两家接口，拼成一个首页；
 // 详情按链接前缀分流：gz: 开头走瓜子，xx: 开头走小小影视；
 // 播放地址两家都是直链 m3u8，直接给播放器，不用再解析。
+// v1.1.0：列表按年份新到旧排序、去掉无封面的空卡、支持按地区筛（华语/欧美/日韩/其他）。
 //
 // 瓜子 https://haiwaiapi.1fc8ab0.com
 //   POST /Pc/Search/GetConditionList {phone_type:3, tid, page, pageSize:30}
@@ -20,10 +21,10 @@
 var WidgetMetadata = {
     id: "noor.home",
     title: "影视Home",
-    description: "瓜子影视 + 小小影视二合一首页：一个列表、一个搜索，点进详情选集播",
+    description: "瓜子影视 + 小小影视二合一首页：电影剧集分开看，按地区筛，按年份新到旧排",
     author: "Noor",
     site: "https://gz360.tv",
-    version: "1.0.0",
+    version: "1.1.0",
     requiredVersion: "0.0.1",
     detailCacheDuration: 60,
     modules: [
@@ -50,6 +51,19 @@ var WidgetMetadata = {
                         { title: "电影解说", value: "jieshuo" },
                         { title: "纪录片", value: "jilupian" },
                         { title: "体育赛事", value: "tiyu" }
+                    ]
+                },
+                {
+                    name: "area",
+                    title: "地区",
+                    type: "enumeration",
+                    value: "all",
+                    enumOptions: [
+                        { title: "全部地区", value: "all" },
+                        { title: "华语", value: "huayu" },
+                        { title: "欧美", value: "oumei" },
+                        { title: "日韩", value: "rihan" },
+                        { title: "其他地区", value: "other" }
                     ]
                 },
                 {
@@ -160,7 +174,8 @@ function gzItem(vod) {
         releaseDate: homeFirst(vod.vod_year, vod.vod_filmtime),
         mediaType: Number(homeFirst(vod.t_id, vod.type_id, vod.cid)) === 1 ? "movie" : "tv",
         rating: homeFirst(vod.vod_scroe, vod.vod_douban_score),
-        link: "gz:" + id
+        link: "gz:" + id,
+        _area: homeFirst(vod.vod_area) || ""
     };
 }
 
@@ -272,7 +287,7 @@ function xxItem(vod) {
     if (!vod || !vod.vod_id) return null;
     var id = String(vod.vod_id);
     var remarks = vod.vod_remarks ? String(vod.vod_remarks) : "";
-    var desc = [vod.type_name || "", remarks, vod.vod_year || ""].filter(function (x) { return x; }).join(" · ");
+    var desc = [vod.type_name || "", remarks, vod.vod_area || "", vod.vod_year || ""].filter(function (x) { return x; }).join(" · ");
     return {
         id: "xx:" + id,
         type: "url",
@@ -284,7 +299,8 @@ function xxItem(vod) {
         releaseDate: vod.vod_year || "",
         mediaType: (Number(vod.type_id) === 1 || Number(vod.type_id) === 6) ? "movie" : "tv",
         rating: vod.vod_score ? String(vod.vod_score) : "",
-        link: "xx:" + id
+        link: "xx:" + id,
+        _area: vod.vod_area || ""
     };
 }
 
@@ -357,6 +373,32 @@ async function xxDetail(vodId) {
 
 // ---------------- 首页：两家合并 ----------------
 
+// 地区分组：按条目 vod_area 里的地区词匹配（两家接口的地区写法不统一，
+// 如“大陆/中国大陆/中国台湾/美国 / 法国”，用包含匹配归组）
+var HOME_REGIONS = {
+    "huayu": ["大陆", "中国", "香港", "台湾", "澳门"],
+    "oumei": ["美国", "英国", "法国", "德国", "加拿大", "意大利", "西班牙", "俄罗斯", "澳大利亚", "爱尔兰", "瑞典", "丹麦", "荷兰", "比利时", "瑞士", "奥地利", "波兰", "捷克", "匈牙利", "希腊", "土耳其", "巴西", "墨西哥", "阿根廷", "新西兰", "挪威", "芬兰", "葡萄牙"],
+    "rihan": ["日本", "韩国"]
+};
+
+function homeRegionMatch(area, region) {
+    if (!region || region === "all") return true;
+    var a = String(area || "");
+    if (region === "other") {
+        return !homeRegionMatch(a, "huayu") && !homeRegionMatch(a, "oumei") && !homeRegionMatch(a, "rihan");
+    }
+    var keys = HOME_REGIONS[region] || [];
+    for (var i = 0; i < keys.length; i++) {
+        if (a.indexOf(keys[i]) !== -1) return true;
+    }
+    return false;
+}
+
+function homeYear(item) {
+    var m = String(item.releaseDate || "").match(/(\d{4})/);
+    return m ? parseInt(m[1], 10) : 0;
+}
+
 function homeMerge(a, b) {
     // 两家交错排，避免一家占满前屏；同名去重（优先留瓜子那条）
     var out = [];
@@ -373,7 +415,16 @@ function homeMerge(a, b) {
         seen[key] = true;
         dedup.push(out[j]);
     }
-    return dedup;
+    // 去掉无封面的空卡，按年份新到旧排，没年份的放最后
+    var cleaned = [];
+    for (var k = 0; k < dedup.length; k++) {
+        var it = dedup[k];
+        if (!it.coverUrl) continue;
+        delete it._area;
+        cleaned.push(it);
+    }
+    cleaned.sort(function (x, y) { return homeYear(y) - homeYear(x); });
+    return cleaned;
 }
 
 async function homeSafe(fn) {
@@ -386,10 +437,18 @@ async function loadList(params) {
     var cat = HOME_CATS[params.category] || null;
     var gzTid = cat ? cat.gz : 0;
     var xxType = cat ? cat.xx : undefined;
+    var area = params.area || "all";
     // 这家没这个分类（gz/xx 为 null）时跳过这家，别让它回全部；
     // 选“全部”时 cat 为空，xx 不传 t、返回全部
     var gz = gzTid === null ? [] : await homeSafe(function () { return gzList(gzTid, page); });
     var xx = xxType === null ? [] : await homeSafe(function () { return xxList(xxType, page); });
+    // 按地区筛时一页分下来太少，再取第 2 页补量
+    if (area !== "all") {
+        if (gzTid !== null) gz = gz.concat(await homeSafe(function () { return gzList(gzTid, page + 1); }));
+        if (xxType !== null) xx = xx.concat(await homeSafe(function () { return xxList(xxType, page + 1); }));
+    }
+    gz = gz.filter(function (x) { return homeRegionMatch(x._area, area); });
+    xx = xx.filter(function (x) { return homeRegionMatch(x._area, area); });
     return homeMerge(gz, xx);
 }
 
