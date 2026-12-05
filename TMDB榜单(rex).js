@@ -1,4 +1,4 @@
-// TMDB 榜单 - Rex 模块 v1.1.0
+// TMDB 榜单 - Rex 模块 v1.1.1
 // 数据走自建 CF Worker 中转，不直连 api.themoviedb.org：
 //   Worker https://tmdb.daniuoxxo.dpdns.org（tmdb-proxy，213 账号）
 //   列表 /api/trending/movie/week、/api/movie/upcoming、/api/movie/popular…
@@ -6,6 +6,8 @@
 // 播放：TMDB 只给元数据，点播放时拿中文片名去瓜子/小小搜同名片，
 //   搜到了就播那家的直链 m3u8，没搜到就播不了（详情页会写明）。
 // v1.1.0：详情页与播放键接通瓜子/小小片源。
+// v1.1.1：修白屏——Rex/测试站返回的 data 有时已是解析好的对象不是字符串，
+//   旧解析直接抛掉导致列表一直是空的，现在两种都认。
 
 var WidgetMetadata = {
     id: "noor.tmdb",
@@ -13,7 +15,7 @@ var WidgetMetadata = {
     description: "TMDB 榜单浏览：过去7天最受欢迎、即将上映、热门电影剧集；点播放按片名去瓜子/小小找源",
     author: "Noor",
     site: "https://www.themoviedb.org",
-    version: "1.1.0",
+    version: "1.1.1",
     requiredVersion: "0.0.1",
     detailCacheDuration: 3600,
     modules: [
@@ -91,7 +93,10 @@ var TMDB_CATS = {
 };
 
 function tmdbParseJson(data) {
+    // 兼容两种返回：Rex/测试站有的把 data 给成已解析好的对象，有的给字符串。
+    // 只按字符串解析的话，对象会被 JSON.parse 抛错，列表就一直是空的。
     if (!data) return null;
+    if (typeof data === "object") return data;
     try { return JSON.parse(data); } catch (e) { return null; }
 }
 
